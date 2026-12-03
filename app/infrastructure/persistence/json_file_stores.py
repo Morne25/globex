@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-import fcntl
 import os
 import tempfile
 from contextlib import contextmanager
@@ -31,7 +30,29 @@ from app.infrastructure.persistence.sql.session_store import SqlFencedSessionSto
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
+try:  # POSIX 文件锁；Windows 没有 fcntl，用 msvcrt.locking 提供等价互斥。
+    import fcntl
+except ImportError:  # pragma: no cover - 仅 Windows
+    fcntl = None
+    import msvcrt
+
 logger = logging.getLogger(__name__)
+
+
+def _lock_file(stream) -> None:
+    if fcntl is not None:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+    else:
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+
+
+def _unlock_file(stream) -> None:
+    if fcntl is not None:
+        fcntl.flock(stream, fcntl.LOCK_UN)
+    else:
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def _safe_name(raw: str) -> str:
@@ -53,11 +74,11 @@ class JsonFilePreferenceStore(PreferenceStore):
     @contextmanager
     def _lock(self, buyer_id):
         with self._path(buyer_id).with_suffix(".lock").open("a") as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+            _lock_file(stream)
             try:
                 yield
             finally:
-                fcntl.flock(stream, fcntl.LOCK_UN)
+                _unlock_file(stream)
 
     async def append(self, preference: BuyerPreference) -> None:
         with self._lock(preference.buyer_id):
